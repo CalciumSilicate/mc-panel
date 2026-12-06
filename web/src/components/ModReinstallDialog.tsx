@@ -180,7 +180,8 @@ export function ModReinstallDialog({ target, onClose }: { target: ModReinstallTa
               {rows.map(row => {
                 const choice = !result && row.status === 'available' && !jobId
                 const fileName = result ? row.current_file_name : row.file_name
-                const detail = [row.source, row.version && ['available', 'installed'].includes(row.status) ? row.version : '', row.detail]
+                const copies = !result && row.duplicate_count ? `${row.duplicate_count + 1} 份旧文件，确认后合并` : ''
+                const detail = [row.source, row.version && ['available', 'installed'].includes(row.status) ? row.version : '', copies, row.detail]
                   .filter(Boolean).join(' · ')
                 return (
                   <li key={row.file_name} className="flex items-start justify-between gap-2 px-3 py-2.5">

@@ -42,6 +42,7 @@ class Row:
     source: str = ""
     detail: str = ""
     candidate: Candidate | None = None
+    duplicates: tuple[str, ...] = ()
 
     def public(self) -> dict:
         return {
@@ -52,6 +53,7 @@ class Row:
             "source": self.source,
             "version": self.candidate.version if self.candidate else None,
             "detail": self.detail,
+            "duplicate_count": len(self.duplicates),
         }
 
 
@@ -226,7 +228,39 @@ async def resolve(directory: Path, rows: list[Row], version: str, loader: str) -
 async def inspect(directory: Path, version: str, loader: str) -> list[Row]:
     rows = await asyncio.to_thread(_read_rows, directory)
     matches = {row.original: row for row in await resolve(directory, [row for row in rows if row.sha1], version, loader)}
-    return [matches.get(row.original, row) for row in rows]
+    groups: dict[tuple[str, str], list[Row]] = {}
+    for row in matches.values():
+        if row.candidate:
+            key = row.candidate.filename.casefold(), row.candidate.sha1
+            groups.setdefault(key, []).append(row)
+    merged = {}
+    folded: set[str] = set()
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        primary = group[0]
+        enabled = any(row.enabled for row in group)
+        target = _target_name(primary.candidate.filename, enabled)
+        primary = next((row for row in group if row.current == target),
+                       next((row for row in group if row.enabled), primary))
+        duplicates = tuple(row.current for row in group if row.original != primary.original)
+        merged[primary.original] = replace(primary, enabled=enabled, duplicates=duplicates)
+        folded.update(duplicates)
+    return [merged.get(row.original, matches.get(row.original, row)) for row in rows if row.original not in folded]
+
+
+def _target_name(filename: str, enabled: bool) -> str:
+    return filename if enabled else filename + ".disabled"
+
+
+def installed_target(directory: Path, row: Row) -> Path | None:
+    candidate = row.candidate
+    if candidate is None:
+        return None
+    target = directory / _target_name(candidate.filename, row.enabled)
+    if not target.is_symlink() and target.is_file() and jar_cache.compute(target) == candidate.sha1:
+        return target
+    return None
 
 
 async def download(row: Row, directory: Path) -> Path:
@@ -254,24 +288,38 @@ def _disable(directory: Path, row: Row) -> Row:
 
 
 def apply(directory: Path, row: Row, staged: Path | None, selected: bool) -> Row:
-    if staged is not None:
+    try:
+        existing = installed_target(directory, row) if selected else None
+    except OSError:
+        existing = None
+    if existing is not None or staged is not None:
         original = directory / row.current
-        name = staged.name if row.enabled else staged.name + ".disabled"
-        target = directory / name
+        target = existing or directory / _target_name(staged.name, row.enabled)
         try:
-            if target == original:
-                staged.replace(target)
-            else:
-                if os.path.lexists(target):
-                    raise FileExistsError("目标文件名已被占用")
-                # Disable before linking the new JAR. On failure the original remains in mods/.
-                row = _disable(directory, row)
-                os.link(staged, target)
+            if existing is None and target != original and os.path.lexists(target):
+                raise FileExistsError("目标文件名已被占用")
+            # Leave the replacement intact and disable competing copies before publishing it.
+            row = _disable_group(directory, row, keep=target.name)
+            if row.status == "disable_failed":
+                return row
+            if existing is None:
+                if target == original:
+                    staged.replace(target)
+                else:
+                    os.link(staged, target)
+            leftovers = []
+            for name in (row.current, *row.duplicates):
+                path = directory / name
+                if path == target:
+                    continue
                 try:
-                    (directory / row.current).unlink()
+                    path.unlink()
                 except OSError:
-                    return replace(row, status="installed", detail=f"旧 JAR 仍保留为 {row.current}", current=name)
-            return replace(row, status="installed", detail="", current=name)
+                    leftovers.append(name)
+            detail = f"已合并 {len(row.duplicates) + 1} 份同一模组" if row.duplicates else ""
+            if leftovers:
+                detail = "旧 JAR 仍保留为 " + "、".join(leftovers)
+            return replace(row, status="installed", detail=detail, current=target.name, duplicates=tuple(leftovers))
         except FileExistsError:
             row = replace(row, status="install_failed", detail="目标文件名已被占用")
         except OSError:
@@ -279,7 +327,19 @@ def apply(directory: Path, row: Row, staged: Path | None, selected: bool) -> Row
     elif row.status == "available":
         row = replace(row, status="install_failed" if selected else "skipped",
                       detail="下载或校验失败" if selected else "")
-    try:
-        return _disable(directory, row)
-    except OSError:
-        return replace(row, status="disable_failed", detail="无法禁用旧文件，请手动处理")
+    return _disable_group(directory, row)
+
+
+def _disable_group(directory: Path, row: Row, *, keep: str = "") -> Row:
+    paths = []
+    failed = []
+    for name in (row.current, *row.duplicates):
+        try:
+            paths.append(name if name == keep else _disable(directory, replace(row, current=name)).current)
+        except OSError:
+            paths.append(name)
+            failed.append(name)
+    row = replace(row, current=paths[0], duplicates=tuple(paths[1:]))
+    if failed:
+        return replace(row, status="disable_failed", detail="无法禁用旧文件 " + "、".join(failed))
+    return row

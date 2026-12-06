@@ -156,7 +156,8 @@ async def _run_reinstall(plan: ReinstallPlan, job_id: str, selected: set[str], r
             for index, row in enumerate(rows):
                 if row.original in selected and row.candidate is not None:
                     try:
-                        staged[row.original] = await mod_reinstall.download(row, Path(temp) / str(index))
+                        if not await asyncio.to_thread(mod_reinstall.installed_target, directory, row):
+                            staged[row.original] = await mod_reinstall.download(row, Path(temp) / str(index))
                     except (OSError, RuntimeError, *mod_reinstall.LOOKUP_ERRORS):
                         pass  # Keep and disable the original; report this row in the result.
                 jobstore.update(job_id, index + 1, len(rows))

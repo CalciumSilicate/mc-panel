@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import shutil
 import tempfile
 import unittest
 import zipfile
@@ -113,6 +114,47 @@ class ModReinstallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "install_failed")
         self.assertEqual((self.directory / result.current).read_bytes(), original)
         self.assertEqual((self.directory / staged.name).read_bytes(), existing)
+
+    async def test_same_verified_target_combines_active_disabled_and_older_copies(self):
+        active = write_jar(self.directory / "mod-1.21.8.jar", "target")
+        duplicate = self.directory / (active.name + ".disabled")
+        shutil.copyfile(active, duplicate)
+        candidate = mod_reinstall.Candidate("2", active.name, "", jar_cache.compute(active), active.stat().st_size)
+
+        async def resolve(_directory, rows, _version, _loader):
+            return [mod_reinstall.replace(row, status="available", candidate=candidate)
+                    if row.original != self.local.name else row for row in rows]
+
+        with patch.object(mod_reinstall, "resolve", side_effect=resolve):
+            local, row = await mod_reinstall.inspect(self.directory, "1.21.8", "fabric")
+        self.assertEqual(local.original, self.local.name)
+        self.assertEqual(row.original, active.name)
+        self.assertEqual(set(row.duplicates), {duplicate.name, self.old.name})
+        self.assertEqual(row.public()["duplicate_count"], 2)
+        self.assertEqual(mod_reinstall.installed_target(self.directory, row), active)
+        result = mod_reinstall.apply(self.directory, row, None, selected=True)
+        self.assertEqual((result.status, result.current, result.detail), ("installed", active.name, "已合并 3 份同一模组"))
+        self.assertEqual({path.name for path in self.directory.iterdir()}, {self.local.name, active.name})
+        self.assertEqual(jar_cache.compute(active), candidate.sha1)
+
+    async def test_shared_target_stays_enabled_if_any_input_was_enabled(self):
+        old_enabled = write_jar(self.directory / "older.jar", "old enabled")
+        staged = write_jar(self.root / "available.jar", "replacement")
+        only_disabled_target = self.directory / (staged.name + ".disabled")
+        shutil.copyfile(staged, only_disabled_target)
+        candidate = mod_reinstall.Candidate("2", staged.name, "", jar_cache.compute(staged), staged.stat().st_size)
+
+        async def resolve(_directory, rows, _version, _loader):
+            return [mod_reinstall.replace(row, status="available", candidate=candidate)
+                    if row.original != self.local.name else row for row in rows]
+
+        with patch.object(mod_reinstall, "resolve", side_effect=resolve):
+            _, row = await mod_reinstall.inspect(self.directory, "1.21.8", "fabric")
+        self.assertEqual(row.original, old_enabled.name)
+        self.assertTrue(row.enabled)
+        result = mod_reinstall.apply(self.directory, row, staged, selected=True)
+        self.assertEqual(result.status, "installed")
+        self.assertEqual({path.name for path in self.directory.iterdir()}, {self.local.name, staged.name})
 
     async def test_task_aborts_if_files_change_while_preparing_downloads(self):
         row = next(row for row in mod_reinstall._read_rows(self.directory) if row.original == self.old.name)

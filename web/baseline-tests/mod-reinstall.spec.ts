@@ -11,7 +11,7 @@ async function mockVersionChange(page: Page, serverType: 'fabric' | 'forge') {
     protected: false, group_id: null, extra_jvm_args: '', java_path_override: '',
   }
   const rows = [
-    { name: 'Server API', file_name: 'api-old.jar', current_file_name: 'api-old.jar', status: 'available', source: 'Modrinth', version: '2', detail: '' },
+    { name: 'Server API', file_name: 'api-old.jar', current_file_name: 'api-old.jar', status: 'available', source: 'Modrinth', version: '2', detail: '', duplicate_count: 2 },
     { name: 'Map Tools', file_name: 'map-old.jar', current_file_name: 'map-old.jar', status: 'available', source: 'CurseForge', version: '4', detail: '' },
     { name: 'Local Rules', file_name: 'local.jar', current_file_name: 'local.jar', status: 'unknown', source: '', version: null, detail: 'Modrinth 和 CurseForge 均未识别' },
     { name: 'MiniBlocks', file_name: 'mini.jar', current_file_name: 'mini.jar', status: 'missing', source: 'Modrinth', version: null, detail: '' },
@@ -48,7 +48,7 @@ async function mockVersionChange(page: Page, serverType: 'fabric' | 'forge') {
     }
     else if (path.endsWith('/jobs/job')) json = {
       status: 'done', downloaded: 4, total: 4, result: [
-        { ...rows[0], status: 'installed', current_file_name: 'api-new.jar' },
+        { ...rows[0], status: 'installed', current_file_name: 'api-new.jar', duplicate_count: 0, detail: '已合并 3 份同一模组' },
         { ...rows[1], status: 'skipped', current_file_name: 'map-old.jar.disabled' },
         { ...rows[2], current_file_name: 'local.jar.disabled' },
         { ...rows[3], current_file_name: 'mini.jar.disabled' },
@@ -73,6 +73,8 @@ test('a Fabric version change shows a read-only plan before applying the selecte
 
   await dialog.getByRole('button', { name: '检查可用版本' }).click()
   await expect(dialog.getByRole('list', { name: '模组兼容清单' })).toBeVisible()
+  await expect(dialog.getByRole('checkbox', { name: /重装 Server API/ })).toHaveCount(1)
+  await expect(dialog.getByText(/3 份旧文件，确认后合并/)).toBeVisible()
   expect(calls.selections).toEqual([])
   await dialog.getByRole('checkbox', { name: /重装 Map Tools/ }).click()
   await dialog.getByRole('button', { name: '重装选中的 1 个' }).click()
@@ -81,6 +83,7 @@ test('a Fabric version change shows a read-only plan before applying the selecte
   for (const text of ['已重装', '未选择', '无兼容版本', '来源未识别', 'local.jar.disabled']) {
     await expect(results.getByText(text, { exact: true })).toBeVisible()
   }
+  await expect(results.getByText(/已合并 3 份同一模组/)).toBeVisible()
   expect(calls.selections).toEqual([['api-old.jar']])
   await dialog.getByRole('button', { name: '完成', exact: true }).click()
   await expect(dialog).toHaveCount(0)

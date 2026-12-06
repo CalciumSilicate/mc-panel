@@ -52,6 +52,7 @@ export interface ModReinstallRow {
   source: string
   version: string | null
   detail: string
+  duplicate_count?: number
 }
 
 export interface ModReinstallPlan {
