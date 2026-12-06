@@ -2,18 +2,22 @@
 from __future__ import annotations
 
 import asyncio
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .. import jobs as jobstore
 from .. import mod_presets
+from .. import mod_reinstall
 from ..config import MOD_LIBRARY
-from ..database import get_db
+from ..database import SessionLocal, get_db
 from ..deps import ensure_not_protected, require_helper
 from ..mcdr import manager as mcdr_manager
 from ..mod_manager import manager as mods
@@ -34,6 +38,30 @@ class CopyToBody(BaseModel):
     targets: list[int]
 
 
+class ReinstallCheckBody(BaseModel):
+    mc_version: str
+
+
+class ReinstallBody(BaseModel):
+    plan_id: str
+    selected: list[str] = Field(default_factory=list)
+    retry: bool = False
+
+
+@dataclass
+class ReinstallPlan:
+    server_id: int
+    target: tuple[str, str, str, str]
+    files: dict[str, tuple[int, ...]]
+    rows: list[mod_reinstall.Row]
+    expires: float
+    job_id: str | None = None
+    finished: bool = False
+
+
+_reinstall_plans: dict[str, ReinstallPlan] = {}
+
+
 def _get_server(db: Session, server_id: int) -> Server:
     server = db.get(Server, server_id)
     if server is None:
@@ -51,6 +79,134 @@ def _ensure_modifiable(server: Server) -> None:
         raise HTTPException(status_code=409, detail="原版服务器不支持模组")
     if mcdr_manager.get_status(server) not in ("stopped", "error"):
         raise HTTPException(status_code=409, detail="请先停止服务器再修改模组")
+
+
+def _reinstall_target(server: Server) -> tuple[str, str, str, str]:
+    ensure_not_protected(server)
+    if server.server_type not in mod_reinstall.LOADERS:
+        raise HTTPException(status_code=409, detail="仅 Fabric 和 Forge 实例支持按版本重装模组")
+    return server.mc_version, server.server_type, server.loader_version, server.dir_name
+
+
+def _verify_reinstall_target(server: Server, plan: ReinstallPlan, *, may_wait: bool = False) -> str:
+    if _reinstall_target(server) != plan.target:
+        raise HTTPException(status_code=409, detail="实例版本已变化，请重新检查兼容性")
+    status = mcdr_manager.get_status(server)
+    if status != "stopped" and not (may_wait and status == "installing"):
+        raise HTTPException(status_code=409, detail="请在核心安装成功且实例停止后重装模组")
+    return status
+
+
+@router.post("/server/{server_id}/reinstall/check")
+async def check_reinstall(
+    server_id: int, body: ReinstallCheckBody, _: str = Depends(require_helper), db: Session = Depends(get_db),
+) -> dict:
+    server = _get_server(db, server_id)
+    target = _reinstall_target(server)
+    if target[0] != body.mc_version:
+        raise HTTPException(status_code=409, detail="实例版本已变化，请重新打开实例编辑")
+    directory = mods.mods_dir(mcdr_manager.instance_dir(server))
+    files = mod_reinstall.snapshot(directory)
+    db.rollback()  # Release the read transaction while querying external catalogs.
+    try:
+        rows = await mod_reinstall.inspect(directory, target[0], target[1])
+    except OSError as exc:
+        raise HTTPException(status_code=409, detail="读取模组文件失败，请重新检查兼容性") from exc
+    if _reinstall_target(_get_server(db, server_id)) != target or mod_reinstall.snapshot(directory) != files:
+        raise HTTPException(status_code=409, detail="实例或模组文件已变化，请重新检查兼容性")
+    now = time.monotonic()
+    for key, old in list(_reinstall_plans.items()):
+        if old.job_id is None and old.expires <= now:
+            del _reinstall_plans[key]
+    if len(_reinstall_plans) >= 200:
+        removable = next((key for key, old in _reinstall_plans.items() if old.job_id is None), None)
+        if removable is None:
+            raise HTTPException(status_code=503, detail="重装任务较多，请稍后检查")
+        del _reinstall_plans[removable]
+    plan_id = uuid4().hex
+    _reinstall_plans[plan_id] = ReinstallPlan(server_id, target, files, rows, now + 1800)
+    return {"plan_id": plan_id, "rows": [row.public() for row in rows]}
+
+
+async def _run_reinstall(plan: ReinstallPlan, job_id: str, selected: set[str], retry: bool, directory: Path) -> None:
+    try:
+        # The version-save route starts core installation separately. Wait for it before writing mods.
+        deadline = time.monotonic() + 900
+        while True:
+            with SessionLocal() as db:
+                status = _verify_reinstall_target(_get_server(db, plan.server_id), plan, may_wait=True)
+            if status == "stopped":
+                break
+            if time.monotonic() >= deadline:
+                raise HTTPException(status_code=409, detail="等待核心安装超时，请确认核心状态后重试")
+            await asyncio.sleep(1)
+
+        if mod_reinstall.snapshot(directory) != plan.files:
+            raise HTTPException(status_code=409, detail="模组文件已变化，请重新检查兼容性")
+        rows = [row for row in plan.rows if not retry or row.status in ("lookup_failed", "install_failed")]
+        if retry:
+            lookup = [row for row in rows if row.status == "lookup_failed"]
+            checked = {row.original: row for row in await mod_reinstall.resolve(directory, lookup, plan.target[0], plan.target[1])}
+            rows = [checked.get(row.original, row) for row in rows]
+            selected = {row.original for row in rows if row.candidate is not None}
+
+        jobstore.update(job_id, 0, len(rows))
+        with TemporaryDirectory(prefix=".mod-reinstall-", dir=directory.parent) as temp:
+            staged: dict[str, Path] = {}
+            for index, row in enumerate(rows):
+                if row.original in selected and row.candidate is not None:
+                    try:
+                        staged[row.original] = await mod_reinstall.download(row, Path(temp) / str(index))
+                    except (OSError, RuntimeError, *mod_reinstall.LOOKUP_ERRORS):
+                        pass  # Keep and disable the original; report this row in the result.
+                jobstore.update(job_id, index + 1, len(rows))
+
+            async with mcdr_manager.lifecycle_lock(plan.server_id):
+                with SessionLocal() as db:
+                    server = _get_server(db, plan.server_id)
+                    _verify_reinstall_target(server, plan)
+                    if mod_reinstall.snapshot(directory) != plan.files:
+                        raise HTTPException(status_code=409, detail="模组文件已变化，请重新检查兼容性")
+                    applied = {row.original: mod_reinstall.apply(directory, row, staged.get(row.original), row.original in selected) for row in rows}
+                    plan.rows = [applied.get(row.original, row) for row in plan.rows]
+                    plan.files = mod_reinstall.snapshot(directory)
+                    plan.finished = True
+                    _refresh_preset_status(server)
+        jobstore.finish(job_id, result=[row.public() for row in plan.rows])
+    except HTTPException as exc:
+        jobstore.fail(job_id, str(exc.detail))
+    except asyncio.CancelledError:
+        jobstore.fail(job_id, "重装任务已中断，请重新检查兼容性")
+        raise
+    except Exception:  # noqa: BLE001 - Upstream and filesystem details can contain private data.
+        jobstore.fail(job_id, "模组重装任务失败，请重新检查兼容性")
+    finally:
+        plan.job_id = None
+        plan.expires = time.monotonic() + 1800
+
+
+@router.post("/server/{server_id}/reinstall")
+async def reinstall_mods(
+    server_id: int, body: ReinstallBody, _: str = Depends(require_helper), db: Session = Depends(get_db),
+) -> dict:
+    server = _get_server(db, server_id)
+    plan = _reinstall_plans.get(body.plan_id)
+    if plan is None or plan.server_id != server_id or plan.expires <= time.monotonic():
+        raise HTTPException(status_code=409, detail="兼容清单已失效，请重新检查")
+    _verify_reinstall_target(server, plan, may_wait=True)
+    if any(old.server_id == server_id and old.job_id is not None for old in _reinstall_plans.values()):
+        raise HTTPException(status_code=409, detail="此实例已有模组重装任务")
+    selected = set(body.selected)
+    if body.retry:
+        valid = plan.finished and not selected and any(row.status in ("lookup_failed", "install_failed") for row in plan.rows)
+    else:
+        valid = not plan.finished and selected <= {row.original for row in plan.rows if row.status == "available"}
+    if not valid or not plan.rows:
+        raise HTTPException(status_code=409, detail="重装项目与兼容清单不一致，请重新检查")
+    directory = mods.mods_dir(mcdr_manager.instance_dir(server))
+    job_id = plan.job_id = jobstore.create()
+    asyncio.create_task(_run_reinstall(plan, job_id, selected, body.retry, directory))
+    return {"job_id": job_id}
 
 
 def _copy_all(src_dir, dst_dir) -> int:

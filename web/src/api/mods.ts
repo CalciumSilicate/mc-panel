@@ -44,6 +44,33 @@ export function listMods(serverId: number): Promise<InstalledMod[]> {
   return apiRequest<InstalledMod[]>(`/mods/server/${serverId}`)
 }
 
+export interface ModReinstallRow {
+  name: string
+  file_name: string
+  current_file_name: string
+  status: 'available' | 'installed' | 'skipped' | 'missing' | 'unknown' | 'unchecked' | 'manual' | 'lookup_failed' | 'install_failed' | 'disable_failed'
+  source: string
+  version: string | null
+  detail: string
+}
+
+export interface ModReinstallPlan {
+  plan_id: string
+  rows: ModReinstallRow[]
+}
+
+export function checkModReinstall(serverId: number, mcVersion: string): Promise<ModReinstallPlan> {
+  return apiRequest(`/mods/server/${serverId}/reinstall/check`, {
+    method: 'POST', body: JSON.stringify({ mc_version: mcVersion }),
+  })
+}
+
+export function reinstallMods(serverId: number, planId: string, selected: string[], retry: boolean) {
+  return apiRequest<{ job_id: string }>(`/mods/server/${serverId}/reinstall`, {
+    method: 'POST', body: JSON.stringify({ plan_id: planId, selected, retry }),
+  })
+}
+
 export function switchMod(serverId: number, fileName: string, enable: boolean) {
   return apiRequest(
     `/mods/server/${serverId}/switch/${encodeURIComponent(fileName)}?enable=${enable}`,

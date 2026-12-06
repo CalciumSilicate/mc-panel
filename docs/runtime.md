@@ -47,6 +47,8 @@ sudo systemctl enable --now mc-panel-runtime mc-panel
 
 更新网站只执行 `sudo systemctl restart mc-panel`。托管服务没有 `PartOf=mc-panel.service`，两者不随网站一同重启。只有升级托管本身、维护 Python 环境或关机时才停止 `mc-panel-runtime`；这会停服。不要在托管仍运行时删除其 Python 环境。
 
+Fabric 和 Forge 的模组兼容检查使用 Modrinth，并用 CurseForge 检查 Modrinth 未匹配的文件。要启用 CurseForge，请将获批的 API Key 以 `MCPANEL_CURSEFORGE_API_KEY` 注入网站服务环境后重启网站。缺少 Key 时，清单会标出尚未完成 CurseForge 检查的文件。
+
 ## Windows
 
 开发使用 `dev.cmd` / `dev.ps1`，正常部署使用 `uv run python run.py --build`。后台托管脱离网站控制台，关闭网站窗口不会停止实例。需要开机启动时，可为运行账号设置任务计划，在登录时执行 `uv run python runtime.py start`，并另外启动网站；账号注销、系统重启的进程寿命由 Windows 管理，不能当作网站更新。

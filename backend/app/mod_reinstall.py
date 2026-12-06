@@ -1,0 +1,285 @@
+"""Check installed mod files by their published fingerprints and stage replacements."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import stat as file_stat
+import struct
+import zipfile
+from dataclasses import dataclass, replace
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+
+from . import jar_cache, net
+from .mod_manager import MODRINTH_API, _read_jar_meta
+
+CURSEFORGE_API = "https://api.curseforge.com/v1"
+LOADERS = {"fabric": 4, "forge": 1}
+LOOKUP_ERRORS = (httpx.HTTPError, ValueError, KeyError, TypeError)
+
+
+@dataclass(frozen=True)
+class Candidate:
+    version: str
+    filename: str
+    url: str
+    sha1: str
+    size: int
+
+
+@dataclass(frozen=True)
+class Row:
+    name: str
+    original: str
+    current: str
+    enabled: bool
+    sha1: str
+    status: str = "unknown"
+    source: str = ""
+    detail: str = ""
+    candidate: Candidate | None = None
+
+    def public(self) -> dict:
+        return {
+            "name": self.name,
+            "file_name": self.original,
+            "current_file_name": self.current,
+            "status": self.status,
+            "source": self.source,
+            "version": self.candidate.version if self.candidate else None,
+            "detail": self.detail,
+        }
+
+
+def snapshot(directory: Path) -> dict[str, tuple[int, ...]]:
+    if not directory.exists():
+        return {}
+    files = {}
+    for path in directory.iterdir():
+        if path.name.removesuffix(".disabled").endswith(".jar"):
+            stat = path.lstat()
+            if file_stat.S_ISREG(stat.st_mode) or file_stat.S_ISLNK(stat.st_mode):
+                files[path.name] = (stat.st_mode, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return files
+
+
+def _read_rows(directory: Path) -> list[Row]:
+    rows = []
+    for name in sorted(snapshot(directory), key=str.lower):
+        path = directory / name
+        enabled = not name.endswith(".disabled")
+        if path.is_symlink():
+            rows.append(Row(name, name, name, enabled, "", "manual", detail="符号链接需手动处理"))
+        else:
+            rows.append(Row(_read_jar_meta(path)["name"], name, name, enabled, jar_cache.compute(path)))
+    return rows
+
+
+def _curseforge_fingerprint(path: Path) -> int:
+    # CurseForge uses MurmurHash2 with seed 1, ignoring four ASCII whitespace bytes.
+    data = path.read_bytes().translate(None, b" \t\r\n")
+    end = len(data) & ~3
+    m, mask = 0x5BD1E995, 0xFFFFFFFF
+    h = 1 ^ len(data)
+    for (word,) in struct.iter_unpack("<I", memoryview(data)[:end]):
+        word = (word * m) & mask
+        h = ((h * m) & mask) ^ ((((word >> 24) ^ word) * m) & mask)
+    if end != len(data):
+        h = ((h ^ int.from_bytes(data[end:], "little")) * m) & mask
+    h = ((h ^ (h >> 13)) * m) & mask
+    return h ^ (h >> 15)
+
+
+async def _json(client: httpx.AsyncClient, method: str, url: str, **kwargs):
+    response = await client.request(method, url, **kwargs)
+    response.raise_for_status()
+    return response.json()
+
+
+def _candidate(version: str, name: str, url: str | None, sha1: str, size: int, source: str) -> Candidate | None:
+    host = urlsplit(url or "").hostname or ""
+    trusted = host == "cdn.modrinth.com" if source == "Modrinth" else host.endswith(".forgecdn.net")
+    if (not url or not url.startswith("https://") or not trusted
+            or not re.fullmatch(r"[^/\\:\x00-\x1f]+\.jar", name) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha1)):
+        return None
+    return Candidate(version, name, url, sha1.lower(), size)
+
+
+def _known(row: Row, source: str, candidate: Candidate | None, compatible: bool) -> Row:
+    if candidate is not None:
+        return replace(row, status="available", source=source, detail="", candidate=candidate)
+    if compatible:
+        return replace(row, status="manual", source=source, detail="此版本需手动下载", candidate=None)
+    return replace(row, status="missing", source=source, detail="", candidate=None)
+
+
+async def _modrinth_lookup(client: httpx.AsyncClient, hashes: list[str], version: str, loader: str):
+    identity = {"hashes": hashes, "algorithm": "sha1"}
+    return await asyncio.gather(
+        _json(client, "POST", f"{MODRINTH_API}/version_files", json=identity),
+        _json(client, "POST", f"{MODRINTH_API}/version_files/update",
+              json={**identity, "game_versions": [version], "loaders": [loader]}),
+        return_exceptions=True,
+    )
+
+
+def _modrinth_row(row: Row, target: dict | None, version: str, loader: str) -> Row:
+    compatible = bool(target and version in target["game_versions"] and loader in target["loaders"])
+    candidate = None
+    if compatible:
+        files = target["files"]
+        primary = next((file for file in files if file.get("primary")), files[0] if files else {})
+        candidate = _candidate(
+            target["version_number"], primary.get("filename", ""), primary.get("url"),
+            primary.get("hashes", {}).get("sha1", ""), primary.get("size", 0), "Modrinth",
+        )
+    return _known(row, "Modrinth", candidate, compatible)
+
+
+async def _curseforge_rows(client: httpx.AsyncClient, directory: Path, rows: list[Row], version: str, loader: str) -> list[Row]:
+    fingerprints = await asyncio.to_thread(lambda: [_curseforge_fingerprint(directory / row.current) for row in rows])
+    matches = await _json(client, "POST", f"{CURSEFORGE_API}/fingerprints/432", json={"fingerprints": list(set(fingerprints))})
+    exact = {match["file"]["fileFingerprint"]: match["file"] for match in matches["data"]["exactMatches"]}
+    projects: dict[int, list[dict] | None] = {}
+    results = []
+    for row, fingerprint in zip(rows, fingerprints, strict=True):
+        match = exact.get(fingerprint)
+        if not match or any(
+            digest["algo"] == 1 and digest["value"].lower() != row.sha1 for digest in match.get("hashes", [])
+        ):
+            results.append(replace(row, detail="Modrinth 和 CurseForge 均未识别") if row.status == "unknown" else row)
+            continue
+        mod_id = match["modId"]
+        if mod_id not in projects:
+            try:
+                response = await _json(client, "GET", f"{CURSEFORGE_API}/mods/{mod_id}/files",
+                                       params={"gameVersion": version, "modLoaderType": LOADERS[loader], "pageSize": 50})
+                projects[mod_id] = response["data"]
+            except LOOKUP_ERRORS:
+                projects[mod_id] = None
+        files = projects[mod_id]
+        if files is None:
+            results.append(replace(row, status="lookup_failed", source="CurseForge", detail="暂时无法查询兼容版本"))
+            continue
+        compatible = sorted(
+            (file for file in files if version in file["gameVersions"] and file.get("isAvailable", True)),
+            key=lambda file: file["fileDate"], reverse=True,
+        )
+        candidate = None
+        for file in compatible:
+            sha1 = next((item["value"] for item in file["hashes"] if item["algo"] == 1), "")
+            candidate = _candidate(file["displayName"], file["fileName"], file["downloadUrl"],
+                                   sha1, file["fileLength"], "CurseForge")
+            if candidate:
+                break
+        results.append(_known(row, "CurseForge", candidate, bool(compatible)))
+    return results
+
+
+async def resolve(directory: Path, rows: list[Row], version: str, loader: str) -> list[Row]:
+    if not rows:
+        return []
+    hashes = list(dict.fromkeys(row.sha1 for row in rows))
+    resolved: dict[str, Row] = {}
+    unknown = []
+    async with net.client(timeout=25, headers={"User-Agent": "CalciumSilicate/mc-panel (github.com/CalciumSilicate/mc-panel)"}) as client:
+        for start in range(0, len(hashes), 100):
+            group = hashes[start:start + 100]
+            identities, targets = await _modrinth_lookup(client, group, version, loader)
+            for row in (row for row in rows if row.sha1 in group):
+                if not isinstance(identities, dict) and (not isinstance(targets, dict) or row.sha1 not in targets):
+                    unknown.append(replace(row, status="lookup_failed", detail="Modrinth 查询失败"))
+                elif not isinstance(targets, dict) and row.sha1 in identities:
+                    resolved[row.original] = replace(row, status="lookup_failed", source="Modrinth", detail="暂时无法查询兼容版本")
+                elif isinstance(targets, dict) and row.sha1 in targets:
+                    try:
+                        resolved[row.original] = _modrinth_row(row, targets[row.sha1], version, loader)
+                    except LOOKUP_ERRORS:
+                        resolved[row.original] = replace(row, status="lookup_failed", source="Modrinth", detail="兼容版本数据异常")
+                elif isinstance(identities, dict) and row.sha1 in identities:
+                    resolved[row.original] = _known(row, "Modrinth", None, False)
+                else:
+                    unknown.append(replace(row, status="unknown", source="", detail="", candidate=None))
+
+    key = os.getenv("MCPANEL_CURSEFORGE_API_KEY", "").strip()
+    if unknown and key:
+        try:
+            async with net.client(timeout=25, headers={"x-api-key": key}) as client:
+                unknown = await _curseforge_rows(client, directory, unknown, version, loader)
+        except LOOKUP_ERRORS:
+            unknown = [replace(row, status="lookup_failed", source="CurseForge",
+                               detail="CurseForge 查询失败" + ("，" + row.detail if row.detail else "")) for row in unknown]
+    elif unknown:
+        unknown = [
+            replace(row, status="unchecked" if row.status == "unknown" else row.status,
+                    detail="CurseForge API 未配置" + ("，" + row.detail if row.detail else "，Modrinth 未匹配"))
+            for row in unknown
+        ]
+    resolved.update((row.original, row) for row in unknown)
+    return [resolved[row.original] for row in rows]
+
+
+async def inspect(directory: Path, version: str, loader: str) -> list[Row]:
+    rows = await asyncio.to_thread(_read_rows, directory)
+    matches = {row.original: row for row in await resolve(directory, [row for row in rows if row.sha1], version, loader)}
+    return [matches.get(row.original, row) for row in rows]
+
+
+async def download(row: Row, directory: Path) -> Path:
+    candidate = row.candidate
+    assert candidate is not None
+    directory.mkdir()
+    dest = directory / candidate.filename
+    await jar_cache.cached_download(candidate.url, dest, algo="sha1", hexhash=candidate.sha1, size=candidate.size)
+    if jar_cache.compute(dest) != candidate.sha1 or not zipfile.is_zipfile(dest):
+        raise ValueError("下载校验失败")
+    return dest
+
+
+def _disable(directory: Path, row: Row) -> Row:
+    path = directory / row.current
+    if path.name.endswith(".disabled"):
+        return row
+    target = path.with_name(path.name + ".disabled")
+    counter = 1
+    while os.path.lexists(target):
+        target = path.with_name(f"{path.stem}.old-{counter}.jar.disabled")
+        counter += 1
+    path.rename(target)
+    return replace(row, current=target.name)
+
+
+def apply(directory: Path, row: Row, staged: Path | None, selected: bool) -> Row:
+    if staged is not None:
+        original = directory / row.current
+        name = staged.name if row.enabled else staged.name + ".disabled"
+        target = directory / name
+        try:
+            if target == original:
+                staged.replace(target)
+            else:
+                if os.path.lexists(target):
+                    raise FileExistsError("目标文件名已被占用")
+                # Disable before linking the new JAR. On failure the original remains in mods/.
+                row = _disable(directory, row)
+                os.link(staged, target)
+                try:
+                    (directory / row.current).unlink()
+                except OSError:
+                    return replace(row, status="installed", detail=f"旧 JAR 仍保留为 {row.current}", current=name)
+            return replace(row, status="installed", detail="", current=name)
+        except FileExistsError:
+            row = replace(row, status="install_failed", detail="目标文件名已被占用")
+        except OSError:
+            row = replace(row, status="install_failed", detail="无法替换原文件")
+    elif row.status == "available":
+        row = replace(row, status="install_failed" if selected else "skipped",
+                      detail="下载或校验失败" if selected else "")
+    try:
+        return _disable(directory, row)
+    except OSError:
+        return replace(row, status="disable_failed", detail="无法禁用旧文件，请手动处理")

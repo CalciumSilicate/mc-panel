@@ -54,6 +54,7 @@ import { ServerConsoleDialog } from '@/components/ServerConsoleDialog'
 import { ServerFilesDialog } from '@/components/ServerFilesDialog'
 import { ServerImportDialog } from '@/components/ServerImportDialog'
 import { ServerExportDialog } from '@/components/ServerExportDialog'
+import { ModReinstallDialog, type ModReinstallTarget } from '@/components/ModReinstallDialog'
 import { ServerLifecycleButton } from '@/components/ServerLifecycleButton'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
@@ -277,6 +278,7 @@ export default function Servers() {
   const [consoleServer, setConsoleServer] = useState<ServerSummary | null>(null)
   const [filesServer, setFilesServer] = useState<ServerSummary | null>(null)
   const [editServer, setEditServer] = useState<ServerSummary | null>(null)
+  const [modReinstall, setModReinstall] = useState<ModReinstallTarget | null>(null)
   const [commandsServer, setCommandsServer] = useState<ServerSummary | null>(null)
   const [commandsDraft, setCommandsDraft] = useState('')
   const [commandsBusy, setCommandsBusy] = useState(false)
@@ -638,8 +640,9 @@ export default function Servers() {
         server={editServer}
         groups={groups ?? []}
         onClose={() => setEditServer(null)}
-        onSaved={() => {
+        onSaved={(target) => {
           setEditServer(null)
+          if (target) setModReinstall(target)
           refresh()
         }}
         onDeleted={() => {
@@ -648,6 +651,8 @@ export default function Servers() {
         }}
         onChanged={refresh}
       /> : null}
+
+      {modReinstall && <ModReinstallDialog target={modReinstall} onClose={() => { setModReinstall(null); refresh() }} />}
 
       <ManageGroupsDialog
         open={manageGroupsOpen}
@@ -998,7 +1003,7 @@ function EditServerDialog({
   server: ServerSummary | null
   groups: ServerGroup[]
   onClose: () => void
-  onSaved: () => void
+  onSaved: (target?: ModReinstallTarget) => void
   onDeleted: () => void
   onChanged: () => void
 }) {
@@ -1263,9 +1268,10 @@ function EditServerDialog({
       return
     }
     setSubmitting(true)
+    let modReinstallTarget: ModReinstallTarget | undefined
     try {
       const coreChanged = version !== server.mc_version || loaderVersion !== server.loader_version
-      await updateServer(server.id, {
+      const saved = await updateServer(server.id, {
         name: name.trim(),
         min_memory: minMemory.trim() || '1G',
         max_memory: maxMemory.trim() || '2G',
@@ -1280,6 +1286,9 @@ function EditServerDialog({
         mcdr_language: mcdrLang,
         startup_commands: startupCmds.split('\n').map((c) => c.trim()).filter(Boolean),
       })
+      if (saved.mc_version !== server.mc_version && !saved.protected && (editType === 'fabric' || editType === 'forge')) {
+        modReinstallTarget = { serverId: server.id, name: saved.name, loader: editType, previousVersion: server.mc_version, mcVersion: saved.mc_version }
+      }
       // Basic-only edits must not rewrite fetched (possibly stale) config.
       if (JSON.stringify(isVelocity ? velCfg : props) !== initialConfig) {
         if (isVelocity) {
@@ -1292,9 +1301,10 @@ function EditServerDialog({
       }
       if (!active.current) return
       showToast('success', coreChanged ? '已保存,正在重新安装核心' : '已保存')
-      onSaved()
+      onSaved(modReinstallTarget)
     } catch (err) {
       showToast('error', err instanceof ApiError ? err.message : '保存失败')
+      if (active.current && modReinstallTarget) onSaved(modReinstallTarget)
     } finally {
       setSubmitting(false)
     }

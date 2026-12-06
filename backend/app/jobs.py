@@ -30,10 +30,12 @@ def update(jid: str, downloaded: int, total: int) -> None:
         job["total"] = total
 
 
-def finish(jid: str, file_name: str = "", message: str = "") -> None:
+def finish(jid: str, file_name: str = "", message: str = "", *, result: list[dict] | None = None) -> None:
     job = _jobs.get(jid)
     if job is not None:
         job.update(status="done", file_name=file_name, message=message)
+        if result is not None:
+            job["result"] = result
 
 
 def fail(jid: str, message: str) -> None:
