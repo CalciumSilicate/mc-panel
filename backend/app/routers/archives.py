@@ -7,12 +7,12 @@ from typing import Literal
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .. import archive_manager as am
 from .. import jobs as jobstore
-from .. import superflat
+from .. import minecraft_data_versions
 from .. import versions as versions_mod
 from ..database import SessionLocal, get_db
 from ..deps import ensure_not_protected, require_auth, require_helper, require_operate, role_at_least
@@ -88,9 +88,29 @@ def _ensure_own_or_helper(user: User, arc: Archive) -> None:
         raise HTTPException(status_code=403, detail="只能操作自己上传的存档")
 
 
+def _archive_out(arc: Archive) -> ArchiveOut:
+    result = ArchiveOut.model_validate(arc)
+    if result.data_version and result.data_version > 0:
+        result.mc_version = minecraft_data_versions.version_for_data_version(result.data_version) or ""
+    else:
+        result.data_version = None
+    return result
+
+
+def backfill_data_versions() -> None:
+    """Read older archives once without holding a database transaction during disk reads."""
+    with SessionLocal() as db:
+        pending = db.execute(select(Archive.id, Archive.filename).where(Archive.data_version.is_(None))).all()
+    for archive_id, filename in pending:
+        number = am.data_version_from_archive(am.archive_path(filename))
+        with SessionLocal.begin() as db:
+            db.execute(update(Archive).where(Archive.id == archive_id, Archive.filename == filename,
+                                             Archive.data_version.is_(None)).values(data_version=max(number or 0, 0)))
+
+
 @router.get("", response_model=list[ArchiveOut])
-def list_archives(_: str = Depends(require_auth), db: Session = Depends(get_db)) -> list[Archive]:
-    return list(db.scalars(select(Archive).order_by(Archive.id.desc())).all())
+def list_archives(_: str = Depends(require_auth), db: Session = Depends(get_db)) -> list[ArchiveOut]:
+    return [_archive_out(arc) for arc in db.scalars(select(Archive).order_by(Archive.id.desc()))]
 
 
 @router.get("/versions", response_model=VersionList)
@@ -123,16 +143,16 @@ async def _do_create(server_id: int, filename: str, job_id: str, owner_user_id: 
             am.archive_path(filename).unlink(missing_ok=True)
             jobstore.fail(job_id, str(exc))
             return
-        # 优先用世界 level.dat 的 DataVersion 反推版本,失败再用服务器版本
-        dv = am.data_version_from_world(inst)
-        mc_version = superflat.version_for_data_version(dv) if dv else server.mc_version
+        # Capture the packed world's data version, even if the running instance changes later.
+        dv = await asyncio.to_thread(am.data_version_from_archive, am.archive_path(filename))
         db.add(Archive(
             name=am.default_archive_name(server, inst),
             filename=filename,
             size=size,
             source="server",
             source_server_id=server_id,
-            mc_version=mc_version or server.mc_version,
+            mc_version=server.mc_version if not dv else "",
+            data_version=max(dv or 0, 0),
             owner_user_id=owner_user_id,
             operator_name=operator_name,
         ))
@@ -160,7 +180,7 @@ async def upload_archive(
     mc_version: str = Form(default=""),
     user: User = Depends(require_operate),
     db: Session = Depends(get_db),
-) -> Archive:
+) -> ArchiveOut:
     name = file.filename or "archive.zip"
     ext = am.archive_ext(name)
     filename = am.new_archive_filename(name)
@@ -172,20 +192,18 @@ async def upload_archive(
     if am.archive_kind(dest) is None:
         dest.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="不支持的格式(支持 zip / tar / tar.gz / tar.bz2 / tar.xz)")
-    # 优先从上传的 level.dat 读 DataVersion 反推版本
-    dv = am.data_version_from_archive(dest)
-    detected = superflat.version_for_data_version(dv) if dv else ""
+    dv = await asyncio.to_thread(am.data_version_from_archive, dest)
     base = name[: -len(ext)] if name.lower().endswith(ext) else name
     rec = Archive(
         name=base or name, filename=filename, size=len(content),
-        source="uploaded", mc_version=detected or mc_version.strip(),
+        source="uploaded", mc_version=mc_version.strip(), data_version=max(dv or 0, 0),
         owner_user_id=user.id,
         operator_name=user.username,
     )
     db.add(rec)
     db.commit()
     db.refresh(rec)
-    return rec
+    return _archive_out(rec)
 
 
 @router.patch("/{archive_id}", response_model=ArchiveOut)
@@ -194,7 +212,7 @@ def update_archive(
     body: ArchiveUpdate,
     user: User = Depends(require_operate),
     db: Session = Depends(get_db),
-) -> Archive:
+) -> ArchiveOut:
     arc = _get_archive(db, archive_id)
     _ensure_own_or_helper(user, arc)
     if body.name is not None and body.name.strip():
@@ -205,7 +223,7 @@ def update_archive(
         arc.notes = body.notes.strip()
     db.commit()
     db.refresh(arc)
-    return arc
+    return _archive_out(arc)
 
 
 @router.get("/{archive_id}/download")

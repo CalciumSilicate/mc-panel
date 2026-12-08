@@ -11,7 +11,7 @@ import shutil
 import tarfile
 import uuid
 import zipfile
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import nbtlib
 
@@ -82,10 +82,9 @@ def data_version_from_world(instance_dir: Path) -> int | None:
 
 def _first_level_dat_name(names: list[str]) -> str | None:
     """从压缩包条目名里挑最靠近根的 level.dat(排除 level.dat_old)。"""
-    cand = [n for n in names if n.endswith("level.dat") and not n.endswith("level.dat_old")]
-    if not cand:
-        return None
-    return min(cand, key=lambda n: n.count("/"))
+    candidates = ((PurePosixPath(name), name) for name in names)
+    return min((name for path, name in candidates if path.name == "level.dat" and not name.endswith("/")),
+               key=lambda name: (len(PurePosixPath(name).parts), PurePosixPath(name).parts), default=None)
 
 
 def data_version_from_archive(path: Path) -> int | None:
@@ -98,7 +97,7 @@ def data_version_from_archive(path: Path) -> int | None:
                 return read_data_version(zf.read(name)) if name else None
         if kind == "tar":
             with tarfile.open(path) as tf:
-                name = _first_level_dat_name([m.name for m in tf.getmembers()])
+                name = _first_level_dat_name([m.name for m in tf.getmembers() if m.isfile()])
                 if not name:
                     return None
                 f = tf.extractfile(name)
@@ -161,12 +160,11 @@ def create_zip(instance_dir: Path, dest: Path, progress=None) -> int:
 
 
 def _find_world_root(extract_dir: Path) -> Path | None:
-    """在解压目录里定位含 level.dat 的目录(包根或某子目录)。"""
-    if (extract_dir / "level.dat").exists():
-        return extract_dir
-    for p in extract_dir.rglob("level.dat"):
-        return p.parent
-    return None
+    """Use the same candidate for restored content and archive version detection."""
+    name = _first_level_dat_name([
+        path.relative_to(extract_dir).as_posix() for path in extract_dir.rglob("level.dat") if path.is_file()
+    ])
+    return (extract_dir / name).parent if name else None
 
 
 def restore_archive(archive_path: Path, instance_dir: Path, progress=None) -> None:

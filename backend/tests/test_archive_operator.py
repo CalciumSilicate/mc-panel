@@ -37,12 +37,11 @@ class ArchiveOperatorTests(unittest.TestCase):
         result = asyncio.run(archives.upload_archive(UploadFile(filename='world.zip', file=data), '', self.user, self.db))
         self.assertEqual(result.operator_name, 'uploader')
         self.user.username = 'renamed'; self.db.commit()
-        self.db.refresh(result)
-        self.assertEqual(result.operator_name, 'uploader')
+        self.assertEqual(self.db.get(Archive, result.id).operator_name, 'uploader')
 
     def test_server_creation_records_initiator(self):
         job = archives.jobstore.create()
-        with patch.object(archives, 'SessionLocal', sessionmaker(bind=self.engine)), patch.object(archives.am, 'create_zip', return_value=42), patch.object(archives.am, 'data_version_from_world', return_value=None):
+        with patch.object(archives, 'SessionLocal', sessionmaker(bind=self.engine)), patch.object(archives.am, 'create_zip', return_value=42), patch.object(archives.am, 'data_version_from_archive', return_value=None):
             asyncio.run(archives._do_create(self.server.id, 'new.zip', job, self.user.id, self.user.username))
         record = self.db.scalar(select(Archive))
         self.assertEqual(record.operator_name, 'uploader')

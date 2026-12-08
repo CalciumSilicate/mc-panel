@@ -45,7 +45,7 @@ manager.line_hook = _line_hook
 async def lifespan(_: FastAPI):
     import asyncio
 
-    from . import host_metrics, mod_presets, uploads
+    from . import host_metrics, minecraft_data_versions, mod_presets, uploads
     from . import pb as pb_mod
     from . import plugin_scan
 
@@ -63,10 +63,13 @@ async def lifespan(_: FastAPI):
     mod_task = asyncio.create_task(mod_presets.worker())
     host_task = asyncio.create_task(host_metrics.worker())
     upload_cleanup_task = asyncio.create_task(uploads.maintenance())
+    minecraft_data_versions.load_cached()
+    version_catalog_task = asyncio.create_task(minecraft_data_versions.worker())
+    archive_versions_task = asyncio.create_task(asyncio.to_thread(archives.backfill_data_versions))
     try:
         yield
     finally:
-        tasks = (scan_task, pb_task, mod_task, host_task, upload_cleanup_task)
+        tasks = (scan_task, pb_task, mod_task, host_task, upload_cleanup_task, version_catalog_task, archive_versions_task)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

@@ -72,6 +72,7 @@ _COLUMN_MIGRATIONS = {
         "owner_user_id": "INTEGER",
         "operator_name": "VARCHAR(120) NOT NULL DEFAULT ''",
         "notes": "TEXT NOT NULL DEFAULT ''",
+        "data_version": "INTEGER",
     },
     "users": {
         "session_id": "VARCHAR(64) NOT NULL DEFAULT ''",

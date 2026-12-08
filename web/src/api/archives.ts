@@ -10,6 +10,7 @@ export interface Archive {
   source: string
   source_server_id: number | null
   mc_version: string
+  data_version?: number | null
   notes: string
   owner_user_id: number | null
   operator_name: string

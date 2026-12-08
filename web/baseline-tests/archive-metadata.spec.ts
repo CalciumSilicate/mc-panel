@@ -1,13 +1,13 @@
 import { expect, test, type Page } from '@playwright/test'
 
-async function archivePage(page: Page, failVersions = false) {
+async function archivePage(page: Page, failVersions = false, dataVersion?: number) {
   await page.addInitScript(() => {
     localStorage.setItem('mcpanel:auth-token', 'test')
     localStorage.setItem('mcpanel:last-page', 'archives')
   })
   let archive = {
     id: 1, name: '测试世界', filename: 'test.zip', size: 1000, source: 'uploaded',
-    source_server_id: null, mc_version: 'legacy-custom', notes: '原备注',
+    source_server_id: null, mc_version: dataVersion ? '' : 'legacy-custom', data_version: dataVersion, notes: '原备注',
     owner_user_id: 7, operator_name: 'player', created_at: '2026-01-01T00:00:00Z',
   }
   const patches: Record<string, unknown>[] = []
@@ -96,4 +96,16 @@ test('unavailable catalog still allows custom versions and note editing', async 
   await dialog.getByRole('button', { name: '保存', exact: true }).click()
   await expect(dialog).toHaveCount(0)
   expect(patches.at(-1)).toMatchObject({ mc_version: 'offline-custom', notes: '网络中断时编辑' })
+})
+
+test('an unmatched DataVersion is shown and kept when editing metadata', async ({ page }) => {
+  const { row, patches } = await archivePage(page, false, 6000)
+  await expect(row.getByText('未知版本（DataVersion: 6000）')).toBeVisible()
+  await row.getByTitle('编辑', { exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '编辑存档' })
+  await expect(dialog.getByLabel('从存档读取的版本')).toHaveValue('未知版本（DataVersion: 6000）')
+  await dialog.getByLabel('备注', { exact: true }).fill('保留版本信息')
+  await dialog.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(dialog).toHaveCount(0)
+  expect(patches.at(-1)).toEqual({ name: '测试世界', notes: '保留版本信息' })
 })

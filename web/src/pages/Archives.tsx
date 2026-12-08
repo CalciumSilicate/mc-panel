@@ -162,7 +162,7 @@ export default function Archives() {
                 {data.map((a) => (
                   <TableRow key={a.id}>
                     <TableCell className="font-medium">{a.name}</TableCell>
-                    <TableCell className="text-muted-foreground">{a.mc_version || '—'}</TableCell>
+                    <TableCell className="text-muted-foreground">{archiveVersionLabel(a)}</TableCell>
                     <TableCell className="min-w-32 max-w-64 text-sm text-muted-foreground">
                       <span className="line-clamp-2 whitespace-pre-wrap break-words" title={a.notes || undefined}>{a.notes || '—'}</span>
                     </TableCell>
@@ -248,6 +248,12 @@ export default function Archives() {
   )
 }
 
+function archiveVersionLabel(archive: Archive) {
+  if (archive.mc_version) return archive.mc_version
+  if (archive.data_version) return `未知版本（DataVersion: ${archive.data_version}）`
+  return '—'
+}
+
 function EditArchiveDialog({
   archive,
   onClose,
@@ -275,7 +281,10 @@ function EditArchiveDialog({
     if (!archive || busy) return
     setBusy(true)
     try {
-      await updateArchive(archive.id, { name: name.trim(), mc_version: mcVersion.trim(), notes: notes.trim() })
+      await updateArchive(archive.id, {
+        name: name.trim(), notes: notes.trim(),
+        ...(archive.data_version ? {} : { mc_version: mcVersion.trim() }),
+      })
       showToast('success', '已保存')
       onSaved()
     } catch (err) {
@@ -290,14 +299,19 @@ function EditArchiveDialog({
       <DialogContent>
         <DialogHeader>
           <DialogTitle>编辑存档</DialogTitle>
-          <DialogDescription>修改存档名称、版本和备注。</DialogDescription>
+          <DialogDescription>修改存档名称和备注。未读取到 DataVersion 时可手动填写版本。</DialogDescription>
         </DialogHeader>
         <div className="grid gap-4 py-2">
           <div className="space-y-2">
             <Label htmlFor="arc-name">名称</Label>
             <Input id="arc-name" value={name} disabled={busy} onChange={(e) => setName(e.target.value)} />
           </div>
-          {archive ? <ArchiveVersionSelect key={archive.id} value={mcVersion} onChange={setMcVersion} disabled={busy} /> : null}
+          {archive?.data_version ? (
+            <div className="space-y-2">
+              <Label htmlFor="arc-version-detected">从存档读取的版本</Label>
+              <Input id="arc-version-detected" value={archiveVersionLabel(archive)} readOnly />
+            </div>
+          ) : archive ? <ArchiveVersionSelect key={archive.id} value={mcVersion} onChange={setMcVersion} disabled={busy} /> : null}
           <div className="space-y-2">
             <Label htmlFor="arc-notes">备注</Label>
             <Textarea id="arc-notes" value={notes} onChange={event => setNotes(event.target.value)} disabled={busy}

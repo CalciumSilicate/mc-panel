@@ -49,6 +49,8 @@ sudo systemctl enable --now mc-panel-runtime mc-panel
 
 Fabric 和 Forge 的模组兼容检查使用 Modrinth，并用 CurseForge 检查 Modrinth 未匹配的文件。要启用 CurseForge，请将获批的 API Key 以 `MCPANEL_CURSEFORGE_API_KEY` 注入网站服务环境后重启网站。缺少 Key 时，清单会标出尚未完成 CurseForge 检查的文件。
 
+世界存档的版本按 `level.dat` 中的 `DataVersion` 从 [Misode 版本目录](https://github.com/misode/mcmeta/blob/summary/versions/data.json) 精确匹配。网站启动后会重新读取已有存档，并每六小时刷新目录。网络中断时继续使用数据目录中的 `minecraft-data-versions.json` 缓存。未匹配的数字会直接显示在存档列表中。
+
 ## Windows
 
 开发使用 `dev.cmd` / `dev.ps1`，正常部署使用 `uv run python run.py --build`。后台托管脱离网站控制台，关闭网站窗口不会停止实例。需要开机启动时，可为运行账号设置任务计划，在登录时执行 `uv run python runtime.py start`，并另外启动网站；账号注销、系统重启的进程寿命由 Windows 管理，不能当作网站更新。

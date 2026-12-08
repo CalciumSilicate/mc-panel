@@ -1,14 +1,20 @@
+import gzip
+import io
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
+from zipfile import ZipFile
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+import nbtlib
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app import database
+from app import database, minecraft_data_versions
 from app.deps import get_current_user
 from app.models import Archive
 from app.routers import archives
@@ -92,3 +98,23 @@ class ArchiveMetadataTests(unittest.TestCase):
             database._migrate_columns()
         with Session(self.engine) as db:
             self.assertEqual(db.get(Archive, 1).notes, '保留的备注')
+
+    def test_data_version_backfill_replaces_incorrect_display_without_editing_archive(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        archive = root / 'world.zip'
+        metadata = io.BytesIO()
+        nbtlib.File({'Data': nbtlib.Compound({'DataVersion': nbtlib.Int(5023)})}).write(metadata)
+        with ZipFile(archive, 'w') as zf:
+            zf.writestr('wrong-level.dat', b'not a world')
+            zf.writestr('nested/backup/level.dat', b'not the restored world')
+            zf.writestr('world/level.dat', gzip.compress(metadata.getvalue()))
+        with patch.object(archives, 'SessionLocal', self.sessions), patch.object(archives.am, 'archive_path', return_value=archive):
+            archives.backfill_data_versions()
+        with patch.object(minecraft_data_versions, '_catalog', ({'26.3': 5023}, {5023: '26.3'})):
+            result = self.client.get('/archives').json()[0]
+            self.assertEqual((result['mc_version'], result['data_version']), ('26.3', 5023))
+        with patch.object(minecraft_data_versions, '_catalog', ({}, {})):
+            result = self.client.get('/archives').json()[0]
+            self.assertEqual((result['mc_version'], result['data_version']), ('', 5023))
+        with self.sessions() as db:
+            self.assertEqual(db.get(Archive, 1).mc_version, 'old-custom')

@@ -325,6 +325,7 @@ class ArchiveOut(BaseModel):
     source: str
     source_server_id: int | None
     mc_version: str
+    data_version: int | None = None
     notes: str = ""
     owner_user_id: int | None = None
     operator_name: str = ""

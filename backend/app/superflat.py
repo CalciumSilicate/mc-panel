@@ -10,7 +10,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import re
 import secrets
 import tempfile
 from pathlib import Path
@@ -18,49 +17,16 @@ from pathlib import Path
 import nbtlib
 from nbtlib import Byte, Compound, Int, List, Long, String
 
-# 已知正式版 → DataVersion(最简映射,未知版本回退到最大已知值)
-DATA_VERSIONS: dict[str, int] = {
-    "1.13": 1519, "1.13.1": 1628, "1.13.2": 1631,
-    "1.14": 1952, "1.14.1": 1957, "1.14.2": 1963, "1.14.3": 1968, "1.14.4": 1976,
-    "1.15": 2225, "1.15.1": 2227, "1.15.2": 2230,
-    "1.16": 2566, "1.16.1": 2567, "1.16.2": 2578, "1.16.3": 2580, "1.16.4": 2584, "1.16.5": 2586,
-    "1.17": 2724, "1.17.1": 2730,
-    "1.18": 2860, "1.18.1": 2865, "1.18.2": 2975,
-    "1.19": 3105, "1.19.1": 3117, "1.19.2": 3120, "1.19.3": 3218, "1.19.4": 3337,
-    "1.20": 3463, "1.20.1": 3465, "1.20.2": 3578, "1.20.3": 3698, "1.20.4": 3700,
-    "1.20.5": 3837, "1.20.6": 3839,
-    "1.21": 3953, "1.21.1": 3955, "1.21.2": 4080, "1.21.3": 4082, "1.21.4": 4189,
-    "1.21.5": 4325, "1.21.6": 4435, "1.21.7": 4438, "1.21.8": 4440,
-}
+from . import minecraft_data_versions
+
 _NEW_FORMAT_MIN = 2504  # 1.16 起用 WorldGenSettings
+# Newer servers upgrade the generated 1.21.8-format template on first load.
+_TEMPLATE_MAX_DATA_VERSION = 4440
 
 
 def data_version_for(mc_version: str) -> int:
-    v = (mc_version or "").strip()
-    if v in DATA_VERSIONS:
-        return DATA_VERSIONS[v]
-    # 同一 1.X 主线取该主线最大已知值
-    m = re.match(r"^1\.(\d+)", v)
-    if m:
-        prefix = f"1.{m.group(1)}"
-        same = [val for key, val in DATA_VERSIONS.items() if key == prefix or key.startswith(prefix + ".")]
-        if same:
-            return max(same)
-    # 未知(快照/更新版本):回退到最大已知值(对全新世界服务端会自行升级)
-    return max(DATA_VERSIONS.values())
-
-
-def version_for_data_version(dv: int) -> str:
-    """由 DataVersion 反查 MC 版本号:精确命中优先,否则取「不超过它的最大已知版本」。"""
-    if not dv:
-        return ""
-    for ver, val in DATA_VERSIONS.items():
-        if val == dv:
-            return ver
-    below = [(val, ver) for ver, val in DATA_VERSIONS.items() if val <= dv]
-    if below:
-        return max(below)[1]
-    return min(DATA_VERSIONS.items(), key=lambda kv: kv[1])[0]
+    declared = minecraft_data_versions.data_version_for(mc_version.strip())
+    return min(declared or _TEMPLATE_MAX_DATA_VERSION, _TEMPLATE_MAX_DATA_VERSION)
 
 
 def _layers_nbt(layers: list[dict]) -> "List":
