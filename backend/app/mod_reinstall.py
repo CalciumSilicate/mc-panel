@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import stat as file_stat
@@ -29,6 +30,13 @@ class Candidate:
     url: str
     sha1: str
     size: int
+
+
+@dataclass(frozen=True)
+class VersionChoice:
+    id: str
+    source: str
+    candidate: Candidate
 
 
 @dataclass(frozen=True)
@@ -129,30 +137,46 @@ async def _modrinth_lookup(client: httpx.AsyncClient, hashes: list[str], version
     )
 
 
+def _modrinth_candidate(target: dict) -> Candidate | None:
+    files = target["files"]
+    primary = next((file for file in files if file.get("primary")), files[0] if files else {})
+    return _candidate(
+        target["version_number"], primary.get("filename", ""), primary.get("url"),
+        primary.get("hashes", {}).get("sha1", ""), primary.get("size", 0), "Modrinth",
+    )
+
+
 def _modrinth_row(row: Row, target: dict | None, version: str, loader: str) -> Row:
     compatible = bool(target and version in target["game_versions"] and loader in target["loaders"])
-    candidate = None
-    if compatible:
-        files = target["files"]
-        primary = next((file for file in files if file.get("primary")), files[0] if files else {})
-        candidate = _candidate(
-            target["version_number"], primary.get("filename", ""), primary.get("url"),
-            primary.get("hashes", {}).get("sha1", ""), primary.get("size", 0), "Modrinth",
-        )
+    candidate = _modrinth_candidate(target) if compatible else None
     return _known(row, "Modrinth", candidate, compatible)
+
+
+async def _curseforge_matches(client: httpx.AsyncClient, fingerprints: list[int]) -> dict[int, dict]:
+    response = await _json(client, "POST", f"{CURSEFORGE_API}/fingerprints/432", json={"fingerprints": list(set(fingerprints))})
+    return {match["file"]["fileFingerprint"]: match["file"] for match in response["data"]["exactMatches"]}
+
+
+def _curseforge_match(exact: dict[int, dict], fingerprint: int, sha1: str) -> dict | None:
+    match = exact.get(fingerprint)
+    if match and not any(digest["algo"] == 1 and digest["value"].lower() != sha1 for digest in match.get("hashes", [])):
+        return match
+    return None
+
+
+def _curseforge_candidate(file: dict) -> Candidate | None:
+    sha1 = next((item["value"] for item in file["hashes"] if item["algo"] == 1), "")
+    return _candidate(file["displayName"], file["fileName"], file["downloadUrl"], sha1, file["fileLength"], "CurseForge")
 
 
 async def _curseforge_rows(client: httpx.AsyncClient, directory: Path, rows: list[Row], version: str, loader: str) -> list[Row]:
     fingerprints = await asyncio.to_thread(lambda: [_curseforge_fingerprint(directory / row.current) for row in rows])
-    matches = await _json(client, "POST", f"{CURSEFORGE_API}/fingerprints/432", json={"fingerprints": list(set(fingerprints))})
-    exact = {match["file"]["fileFingerprint"]: match["file"] for match in matches["data"]["exactMatches"]}
+    exact = await _curseforge_matches(client, fingerprints)
     projects: dict[int, list[dict] | None] = {}
     results = []
     for row, fingerprint in zip(rows, fingerprints, strict=True):
-        match = exact.get(fingerprint)
-        if not match or any(
-            digest["algo"] == 1 and digest["value"].lower() != row.sha1 for digest in match.get("hashes", [])
-        ):
+        match = _curseforge_match(exact, fingerprint, row.sha1)
+        if not match:
             results.append(replace(row, detail="Modrinth 和 CurseForge 均未识别") if row.status == "unknown" else row)
             continue
         mod_id = match["modId"]
@@ -173,13 +197,48 @@ async def _curseforge_rows(client: httpx.AsyncClient, directory: Path, rows: lis
         )
         candidate = None
         for file in compatible:
-            sha1 = next((item["value"] for item in file["hashes"] if item["algo"] == 1), "")
-            candidate = _candidate(file["displayName"], file["fileName"], file["downloadUrl"],
-                                   sha1, file["fileLength"], "CurseForge")
+            candidate = _curseforge_candidate(file)
             if candidate:
                 break
         results.append(_known(row, "CurseForge", candidate, bool(compatible)))
     return results
+
+
+async def compatible_choices(path: Path, sha1: str, version: str, loader: str) -> tuple[str, list[VersionChoice]]:
+    """Identify the installed JAR by its published fingerprint, then show alternate compatible releases."""
+    async with net.client(timeout=25, headers={"User-Agent": "CalciumSilicate/mc-panel (github.com/CalciumSilicate/mc-panel)"}) as client:
+        versions = await _json(client, "POST", f"{MODRINTH_API}/version_files", json={"hashes": [sha1], "algorithm": "sha1"})
+        if sha1 in versions:
+            project_id = versions[sha1]["project_id"]
+            files = await _json(client, "GET", f"{MODRINTH_API}/project/{project_id}/version",
+                                params={"game_versions": json.dumps([version]), "loaders": json.dumps([loader])})
+            choices = [VersionChoice(file["id"], "Modrinth", candidate) for file in files
+                       if version in file["game_versions"] and loader in file["loaders"]
+                       and (candidate := _modrinth_candidate(file)) and candidate.sha1 != sha1]
+            return "Modrinth", choices
+
+    key = os.getenv("MCPANEL_CURSEFORGE_API_KEY", "").strip()
+    if not key:
+        return "", []
+    fingerprint = await asyncio.to_thread(_curseforge_fingerprint, path)
+    async with net.client(timeout=25, headers={"x-api-key": key}) as client:
+        exact = await _curseforge_matches(client, [fingerprint])
+        match = _curseforge_match(exact, fingerprint, sha1)
+        if not match:
+            return "", []
+        project_id = match["modId"]
+        params = {"gameVersion": version, "modLoaderType": LOADERS[loader], "pageSize": 50, "index": 0}
+        choices = []
+        while True:
+            response = await _json(client, "GET", f"{CURSEFORGE_API}/mods/{project_id}/files", params=params)
+            files = response["data"]
+            choices.extend(VersionChoice(str(file["id"]), "CurseForge", candidate) for file in files
+                           if version in file["gameVersions"] and file.get("isAvailable", True)
+                           and (candidate := _curseforge_candidate(file)) and candidate.sha1 != sha1)
+            params["index"] += len(files)
+            if not files or params["index"] >= response.get("pagination", {}).get("totalCount", 0):
+                break
+        return "CurseForge", choices
 
 
 async def resolve(directory: Path, rows: list[Row], version: str, loader: str) -> list[Row]:
@@ -264,14 +323,32 @@ def installed_target(directory: Path, row: Row) -> Path | None:
 
 
 async def download(row: Row, directory: Path) -> Path:
-    candidate = row.candidate
-    assert candidate is not None
+    assert row.candidate is not None
+    return await download_candidate(row.candidate, directory)
+
+
+async def download_candidate(candidate: Candidate, directory: Path, progress=None) -> Path:
     directory.mkdir()
     dest = directory / candidate.filename
-    await jar_cache.cached_download(candidate.url, dest, algo="sha1", hexhash=candidate.sha1, size=candidate.size)
+    await jar_cache.cached_download(candidate.url, dest, algo="sha1", hexhash=candidate.sha1, size=candidate.size, progress=progress)
     if jar_cache.compute(dest) != candidate.sha1 or not zipfile.is_zipfile(dest):
         raise ValueError("下载校验失败")
     return dest
+
+
+def replace_installed_version(original: Path, staged: Path) -> str:
+    """Replace exactly one installed file, keeping its enabled state and refusing unrelated collisions."""
+    target = original.with_name(_target_name(staged.name, not original.name.endswith(".disabled")))
+    if target == original:
+        staged.replace(target)
+    else:
+        os.link(staged, target)
+        try:
+            original.unlink()
+        except OSError:
+            target.unlink()
+            raise
+    return target.name
 
 
 def _disable(directory: Path, row: Row) -> Row:

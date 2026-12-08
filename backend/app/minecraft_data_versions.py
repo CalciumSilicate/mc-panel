@@ -13,7 +13,7 @@ import httpx
 from . import net
 from .config import DATA_DIR
 
-CATALOG_URL = "https://raw.githubusercontent.com/misode/mcmeta/summary/versions/data.json"
+CATALOG_URL = "https://api.github.com/repos/misode/mcmeta/contents/versions/data.json?ref=summary"
 CACHE_PATH = DATA_DIR / "minecraft-data-versions.json"
 REFRESH_INTERVAL = 6 * 60 * 60
 RETRY_INTERVAL = 15 * 60
@@ -92,7 +92,7 @@ def _save_cache(payload: bytes, path: Path) -> None:
 async def refresh() -> None:
     global _catalog
     async with net.client(timeout=20) as client:
-        response = await client.get(CATALOG_URL)
+        response = await client.get(CATALOG_URL, headers={"Accept": "application/vnd.github.raw+json"})
         response.raise_for_status()
     new_catalog = _indexes(response.json())
     _catalog = new_catalog

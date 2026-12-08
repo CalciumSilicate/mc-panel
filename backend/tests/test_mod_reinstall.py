@@ -83,6 +83,41 @@ class ModReinstallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((mod.status, mod.source, mod.candidate.version), ("available", "CurseForge", "Forge 2"))
         self.assertEqual(local.status, "unknown")
 
+    async def test_installed_versions_list_only_alternate_compatible_modrinth_files(self):
+        def version(version_id, loader, digest):
+            return {"id": version_id, "version_number": version_id, "game_versions": ["1.21.8"], "loaders": [loader],
+                    "files": [{"filename": f"{version_id}.jar", "url": "https://cdn.modrinth.com/test",
+                               "hashes": {"sha1": digest}, "size": 40}]}
+
+        def respond(request):
+            if request.url.path == "/v2/version_files":
+                self.assertIn(self.sha1.encode(), request.content)
+                return httpx.Response(200, json={self.sha1: {"project_id": "mod"}})
+            self.assertEqual(request.url.path, "/v2/project/mod/version")
+            self.assertEqual(request.url.params["game_versions"], '["1.21.8"]')
+            self.assertEqual(request.url.params["loaders"], '["fabric"]')
+            return httpx.Response(200, json=[version("same", "fabric", self.sha1), version("older", "fabric", "a" * 40),
+                                             version("forge-only", "forge", "b" * 40)])
+
+        with self.transport(respond):
+            source, choices = await mod_reinstall.compatible_choices(self.old, self.sha1, "1.21.8", "fabric")
+        self.assertEqual(source, "Modrinth")
+        self.assertEqual([choice.candidate.filename for choice in choices], ["older.jar"])
+
+    def test_change_version_keeps_old_file_on_collision_and_preserves_disabled_state(self):
+        staged = write_jar(self.root / "new.jar", "replacement")
+        target = write_jar(self.directory / "new.jar.disabled", "occupied")
+        original = self.old.read_bytes()
+        occupied = target.read_bytes()
+        with self.assertRaises(FileExistsError):
+            mod_reinstall.replace_installed_version(self.old, staged)
+        self.assertEqual(self.old.read_bytes(), original)
+        self.assertEqual(target.read_bytes(), occupied)
+        target.unlink()
+        self.assertEqual(mod_reinstall.replace_installed_version(self.old, staged), target.name)
+        self.assertFalse(self.old.exists())
+        self.assertEqual(target.read_bytes(), staged.read_bytes())
+
     async def test_modrinth_outage_is_distinct_from_no_match(self):
         def respond(request):
             return httpx.Response(503 if request.url.host == "api.modrinth.com" else 200,

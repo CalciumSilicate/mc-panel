@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, Copy, Download, Loader2, RefreshCw, Replace, Search, Trash2, Upload, X } from 'lucide-react'
+import { ArrowLeftRight, Check, Copy, Download, Loader2, RefreshCw, Replace, Search, Trash2, Upload, X } from 'lucide-react'
 
 import { ApiError } from '@/api/client'
 import {
@@ -23,6 +23,7 @@ import { pollJob } from '@/api/jobs'
 import { type ServerSummary, listServers } from '@/api/servers'
 import { ServerLifecycleButton } from '@/components/ServerLifecycleButton'
 import { InlineLoader } from '@/components/PageLoader'
+import { InstalledModVersionDialog } from '@/components/InstalledModVersionDialog'
 import { Pagination } from '@/components/Pagination'
 import { usePaged } from '@/lib/use-paged'
 import { ServerPickerDialog } from '@/components/ServerPickerDialog'
@@ -59,6 +60,7 @@ export default function Mods() {
   const { data: servers, refresh: refreshServers } = useResource(() => listServers(), [])
   const [serverId, setServerId] = useState<number | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
+  const [versionMod, setVersionMod] = useState<InstalledMod | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -158,7 +160,7 @@ export default function Mods() {
             <Copy className="h-4 w-4" />
             复制到服务器
           </Button>
-          <Select value={serverId === null ? undefined : String(serverId)} onValueChange={(v) => setServerId(Number(v))}>
+          <Select value={serverId === null ? undefined : String(serverId)} onValueChange={(v) => { setVersionMod(null); setServerId(Number(v)) }}>
             <SelectTrigger className="w-44">
               <SelectValue placeholder="选择服务器" />
             </SelectTrigger>
@@ -244,7 +246,21 @@ export default function Mods() {
                               onCheckedChange={(c) => run(m.file_name, () => switchMod(serverId, m.file_name, c), c ? '已启用' : '已禁用')}
                             />
                           </TableCell>
-                          <TableCell className="text-right">
+                          <TableCell className="whitespace-nowrap text-right">
+                            {server && ['fabric', 'forge'].includes(server.server_type) && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon"
+                                className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                                title="变更模组版本"
+                                aria-label={`变更模组版本：${m.name}`}
+                                disabled={readOnly || busy === m.file_name}
+                                onClick={() => setVersionMod(m)}
+                              >
+                                <ArrowLeftRight className="h-4 w-4" aria-hidden="true" />
+                              </Button>
+                            )}
                             <Button
                               type="button"
                               variant="ghost"
@@ -266,6 +282,20 @@ export default function Mods() {
                 </div>
               )}
             </PageSurface>
+            {versionMod && (
+              <InstalledModVersionDialog
+                key={`${serverId}:${versionMod.file_name}`}
+                serverId={serverId}
+                mod={versionMod}
+                readOnly={readOnly}
+                onClose={() => setVersionMod(null)}
+                onChanged={version => {
+                  showToast('success', `已切换到 ${version}`)
+                  setVersionMod(null)
+                  installed.refresh()
+                }}
+              />
+            )}
           </TabsContent>
 
           <TabsContent value="modrinth" className="pt-4">

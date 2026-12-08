@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .. import jobs as jobstore
+from .. import jar_cache, jobs as jobstore
 from .. import mod_presets
 from .. import mod_reinstall
 from ..config import MOD_LIBRARY
@@ -46,6 +46,13 @@ class ReinstallBody(BaseModel):
     plan_id: str
     selected: list[str] = Field(default_factory=list)
     retry: bool = False
+
+
+class ChangeModVersionBody(BaseModel):
+    version_id: str = Field(min_length=1, max_length=128)
+    source: str = Field(pattern=r"^(Modrinth|CurseForge)$")
+    sha1: str = Field(pattern=r"^[0-9a-f]{40}$")
+    mc_version: str = Field(min_length=1, max_length=64)
 
 
 @dataclass
@@ -233,6 +240,93 @@ def list_installed(
 ) -> list[dict]:
     server = _get_server(db, server_id)
     return mods.list_mods(mcdr_manager.instance_dir(server), server.server_type)
+
+
+def _installed_version_target(server: Server, file_name: str) -> tuple[tuple[str, str, str, str], Path, tuple[int, ...]]:
+    target = _reinstall_target(server)
+    _ensure_modifiable(server)
+    if not file_name.removesuffix(".disabled").endswith(".jar") or any(char in file_name for char in "/\\:"):
+        raise HTTPException(status_code=404, detail="模组文件不存在")
+    directory = mods.mods_dir(mcdr_manager.instance_dir(server))
+    path = directory / file_name
+    try:
+        signature = mod_reinstall.snapshot(directory).get(file_name)
+    except OSError as exc:
+        raise HTTPException(status_code=409, detail="无法读取模组文件") from exc
+    if signature is None or path.is_symlink():
+        raise HTTPException(status_code=404, detail="模组文件不存在或无法替换")
+    return target, path, signature
+
+
+async def _installed_choices(path: Path, target: tuple[str, str, str, str], expected_sha1: str | None = None):
+    try:
+        sha1 = await asyncio.to_thread(jar_cache.compute, path)
+        if expected_sha1 is not None and sha1 != expected_sha1:
+            raise HTTPException(status_code=409, detail="原模组文件已变化，请重新选择版本")
+        source, choices = await mod_reinstall.compatible_choices(path, sha1, target[0], target[1])
+        return sha1, source, choices
+    except OSError as exc:
+        raise HTTPException(status_code=409, detail="原模组文件已变化，请重新选择版本") from exc
+    except mod_reinstall.LOOKUP_ERRORS as exc:
+        raise HTTPException(status_code=502, detail="暂时无法查询模组版本，请重试") from exc
+
+
+@router.get("/server/{server_id}/installed/{file_name}/versions")
+async def installed_mod_versions(
+    server_id: int, file_name: str, _: str = Depends(require_helper), db: Session = Depends(get_db),
+) -> dict:
+    target, path, signature = _installed_version_target(_get_server(db, server_id), file_name)
+    db.rollback()
+    sha1, source, choices = await _installed_choices(path, target)
+    if _installed_version_target(_get_server(db, server_id), file_name) != (target, path, signature):
+        raise HTTPException(status_code=409, detail="实例或模组文件已变化，请重新查询")
+    return {"mc_version": target[0], "sha1": sha1, "source": source, "versions": [
+        {"id": choice.id, "version": choice.candidate.version, "file_name": choice.candidate.filename}
+        for choice in choices
+    ]}
+
+
+@router.post("/server/{server_id}/installed/{file_name}/versions")
+async def change_installed_mod_version(
+    server_id: int, file_name: str, body: ChangeModVersionBody, _: str = Depends(require_helper), db: Session = Depends(get_db),
+) -> dict:
+    target, path, signature = _installed_version_target(_get_server(db, server_id), file_name)
+    if target[0] != body.mc_version:
+        raise HTTPException(status_code=409, detail="实例游戏版本已变化，请重新选择模组版本")
+    db.rollback()
+    _, source, choices = await _installed_choices(path, target, body.sha1)
+    choice = next((item for item in choices if item.id == body.version_id and item.source == body.source), None)
+    if source != body.source or choice is None:
+        raise HTTPException(status_code=409, detail="该版本当前不可用，请重新查询")
+
+    job_id = jobstore.create()
+
+    async def task() -> None:
+        try:
+            with TemporaryDirectory(prefix=".mod-version-", dir=path.parent.parent) as directory:
+                staged = await mod_reinstall.download_candidate(
+                    choice.candidate, Path(directory) / "staged", lambda done, total: jobstore.update(job_id, done, total),
+                )
+                async with mcdr_manager.lifecycle_lock(server_id):
+                    with SessionLocal() as session:
+                        server = _get_server(session, server_id)
+                        if _installed_version_target(server, file_name) != (target, path, signature):
+                            raise HTTPException(status_code=409, detail="实例或模组文件已变化，请重新查询")
+                        name = mod_reinstall.replace_installed_version(path, staged)
+                        _refresh_preset_status(server)
+            jobstore.finish(job_id, name)
+        except HTTPException as exc:
+            jobstore.fail(job_id, str(exc.detail))
+        except FileExistsError:
+            jobstore.fail(job_id, "目标文件名已被占用，请先检查已安装模组")
+        except (OSError, RuntimeError, *mod_reinstall.LOOKUP_ERRORS):
+            jobstore.fail(job_id, "无法下载、校验或替换模组文件")
+        except asyncio.CancelledError:
+            jobstore.fail(job_id, "版本变更已中断，请刷新模组列表")
+            raise
+
+    asyncio.create_task(task())
+    return {"job_id": job_id}
 
 
 @router.post("/server/{server_id}/copy-to")

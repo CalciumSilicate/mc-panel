@@ -44,6 +44,25 @@ export function listMods(serverId: number): Promise<InstalledMod[]> {
   return apiRequest<InstalledMod[]>(`/mods/server/${serverId}`)
 }
 
+export interface InstalledModVersions {
+  mc_version: string
+  sha1: string
+  source: '' | 'Modrinth' | 'CurseForge'
+  versions: { id: string; version: string; file_name: string }[]
+}
+
+export function listInstalledModVersions(serverId: number, fileName: string, signal: AbortSignal) {
+  return apiRequest<InstalledModVersions>(`/mods/server/${serverId}/installed/${encodeURIComponent(fileName)}/versions`, { signal })
+}
+
+export function changeInstalledModVersion(serverId: number, fileName: string, selection: {
+  version_id: string; mc_version: string; sha1: string; source: 'Modrinth' | 'CurseForge'
+}) {
+  return apiRequest<{ job_id: string }>(`/mods/server/${serverId}/installed/${encodeURIComponent(fileName)}/versions`, {
+    method: 'POST', body: JSON.stringify(selection),
+  })
+}
+
 export interface ModReinstallRow {
   name: string
   file_name: string
